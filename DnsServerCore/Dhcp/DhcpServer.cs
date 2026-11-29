@@ -814,7 +814,18 @@ namespace DnsServerCore.Dhcp
                 string reverseZoneName = null;
 
                 //update forward zone
-                AuthZoneInfo zoneInfo = _dnsServer.AuthZoneManager.FindAuthZoneInfo(scope.DomainName);
+                AuthZoneInfo zoneInfo = _dnsServer.AuthZoneManager.FindAuthZoneInfo(domain);
+                if ((zoneInfo is not null) && zoneInfo.Name.EndsWith("." + scope.DomainName, StringComparison.OrdinalIgnoreCase))
+                {
+                    //domain name is the apex of, or falls into, a child zone of the scope domain name; update the child zone
+                    if ((zoneInfo.Type != AuthZoneType.Primary) && (zoneInfo.Type != AuthZoneType.Forwarder))
+                        throw new DhcpServerException("Cannot update DNS zone '" + zoneInfo.DisplayName + "': not a primary or a forwarder zone.");
+                }
+                else
+                {
+                    zoneInfo = _dnsServer.AuthZoneManager.FindAuthZoneInfo(scope.DomainName);
+                }
+
                 if (zoneInfo is null)
                 {
                     //zone does not exists; create new primary zone
