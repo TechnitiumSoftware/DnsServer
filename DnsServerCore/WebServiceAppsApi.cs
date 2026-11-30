@@ -162,7 +162,8 @@ namespace DnsServerCore
                 {
                     JsonElement jsonStoreAppsArray = default;
 
-                    if (apps.Count > 0)
+                    //contact the App Store for update info only when an update check is enabled
+                    if ((apps.Count > 0) && (_dnsWebService._dnsServer.EnableCheckForUpdate || _dnsWebService._dnsServer.DnsApplicationManager.EnableAutomaticUpdate))
                     {
                         try
                         {
