@@ -407,7 +407,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
 
                             await using (NpgsqlCommand command = connection.CreateCommand())
                             {
-                                command.CommandText = "CREATE INDEX index_server ON dns_logs (server);";
+                                command.CommandText = "DROP INDEX IF EXISTS index_server;";
 
                                 try
                                 {
@@ -419,7 +419,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
 
                             await using (NpgsqlCommand command = connection.CreateCommand())
                             {
-                                command.CommandText = "CREATE INDEX index_timestamp ON dns_logs (timestamp);";
+                                command.CommandText = "DROP INDEX IF EXISTS index_timestamp;";
 
                                 try
                                 {
@@ -431,7 +431,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
 
                             await using (NpgsqlCommand command = connection.CreateCommand())
                             {
-                                command.CommandText = "CREATE INDEX index_client_ip ON dns_logs (client_ip);";
+                                command.CommandText = "DROP INDEX IF EXISTS index_client_ip;";
 
                                 try
                                 {
@@ -440,6 +440,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
                                 catch
                                 { }
                             }
+
 
                             await using (NpgsqlCommand command = connection.CreateCommand())
                             {
