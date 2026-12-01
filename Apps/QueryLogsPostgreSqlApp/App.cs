@@ -405,6 +405,43 @@ CREATE TABLE IF NOT EXISTS dns_logs
                                 await command.ExecuteNonQueryAsync();
                             }
 
+                                                        await using (NpgsqlCommand command = connection.CreateCommand())
+                            {
+                                command.CommandText = "DROP INDEX IF EXISTS index_server;";
+
+                                try
+                                {
+                                    await command.ExecuteNonQueryAsync();
+                                }
+                                catch
+                                { }
+                            }
+
+                            await using (NpgsqlCommand command = connection.CreateCommand())
+                            {
+                                command.CommandText = "DROP INDEX IF EXISTS index_timestamp;";
+
+                                try
+                                {
+                                    await command.ExecuteNonQueryAsync();
+                                }
+                                catch
+                                { }
+                            }
+
+                            await using (NpgsqlCommand command = connection.CreateCommand())
+                            {
+                                command.CommandText = "DROP INDEX IF EXISTS index_client_ip;";
+
+                                try
+                                {
+                                    await command.ExecuteNonQueryAsync();
+                                }
+                                catch
+                                { }
+                            }
+
+
                             await using (NpgsqlCommand command = connection.CreateCommand())
                             {
                                 command.CommandText = "CREATE INDEX index_protocol ON dns_logs (protocol);";
