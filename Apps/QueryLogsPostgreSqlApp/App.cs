@@ -405,7 +405,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
                                 await command.ExecuteNonQueryAsync();
                             }
 
-                                                        await using (NpgsqlCommand command = connection.CreateCommand())
+                            await using (NpgsqlCommand command = connection.CreateCommand())
                             {
                                 command.CommandText = "DROP INDEX IF EXISTS index_server;";
 
