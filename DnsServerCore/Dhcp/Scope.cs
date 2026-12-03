@@ -1027,70 +1027,78 @@ namespace DnsServerCore.Dhcp
                 return existingOffer;
             }
 
-            //find offer ip address
-            IPAddress offerAddress = null;
-
-            if (request.RequestedIpAddress != null)
+            try
             {
-                //client wish to get this address
-                IPAddress requestedAddress = request.RequestedIpAddress.Address;
+                //find offer ip address
+                IPAddress offerAddress = null;
 
-                if (IsAddressInRange(requestedAddress))
+                if (request.RequestedIpAddress != null)
                 {
-                    AddressStatus addressStatus = await IsAddressAvailableAsync(requestedAddress);
-                    if (addressStatus.IsAddressAvailable)
-                        offerAddress = requestedAddress;
-                }
-            }
+                    //client wish to get this address
+                    IPAddress requestedAddress = request.RequestedIpAddress.Address;
 
-            if (offerAddress is null)
-            {
-                await _lastAddressOfferedLock.WaitAsync();
-                try
-                {
-                    //find free address from scope
-                    offerAddress = _lastAddressOffered;
-                    uint endingAddressNumber = _endingAddress.ConvertIpToNumber();
-                    bool offerAddressWasResetFromEnd = false;
-
-                    while (true)
+                    if (IsAddressInRange(requestedAddress))
                     {
-                        uint nextOfferAddressNumber = offerAddress.ConvertIpToNumber() + 1u;
+                        AddressStatus addressStatus = await IsAddressAvailableAsync(requestedAddress);
+                        if (addressStatus.IsAddressAvailable)
+                            offerAddress = requestedAddress;
+                    }
+                }
 
-                        if (nextOfferAddressNumber > endingAddressNumber)
+                if (offerAddress is null)
+                {
+                    await _lastAddressOfferedLock.WaitAsync();
+                    try
+                    {
+                        //find free address from scope
+                        offerAddress = _lastAddressOffered;
+                        uint endingAddressNumber = _endingAddress.ConvertIpToNumber();
+                        bool offerAddressWasResetFromEnd = false;
+
+                        while (true)
                         {
-                            if (offerAddressWasResetFromEnd)
-                            {
-                                _log.Write("DHCP Server failed to offer IP address to " + request.GetClientFullIdentifier() + " for scope '" + _name + "': address unavailable due to address pool exhaustion.");
+                            uint nextOfferAddressNumber = offerAddress.ConvertIpToNumber() + 1u;
 
-                                return null;
+                            if (nextOfferAddressNumber > endingAddressNumber)
+                            {
+                                if (offerAddressWasResetFromEnd)
+                                {
+                                    _log.Write("DHCP Server failed to offer IP address to " + request.GetClientFullIdentifier() + " for scope '" + _name + "': address unavailable due to address pool exhaustion.");
+
+                                    return null;
+                                }
+
+                                offerAddress = IPAddressExtensions.ConvertNumberToIp(_startingAddress.ConvertIpToNumber() - 1u);
+                                offerAddressWasResetFromEnd = true;
+                                continue;
                             }
 
-                            offerAddress = IPAddressExtensions.ConvertNumberToIp(_startingAddress.ConvertIpToNumber() - 1u);
-                            offerAddressWasResetFromEnd = true;
-                            continue;
+                            offerAddress = IPAddressExtensions.ConvertNumberToIp(nextOfferAddressNumber);
+
+                            AddressStatus addressStatus = await IsAddressAvailableAsync(offerAddress);
+                            if (addressStatus.IsAddressAvailable)
+                                break;
+
+                            if (addressStatus.NewAddress is not null)
+                                offerAddress = addressStatus.NewAddress;
                         }
 
-                        offerAddress = IPAddressExtensions.ConvertNumberToIp(nextOfferAddressNumber);
-
-                        AddressStatus addressStatus = await IsAddressAvailableAsync(offerAddress);
-                        if (addressStatus.IsAddressAvailable)
-                            break;
-
-                        if (addressStatus.NewAddress is not null)
-                            offerAddress = addressStatus.NewAddress;
+                        _lastAddressOffered = offerAddress;
                     }
+                    finally
+                    {
+                        _lastAddressOfferedLock.Release();
+                    }
+                }
 
-                    _lastAddressOffered = offerAddress;
-                }
-                finally
-                {
-                    _lastAddressOfferedLock.Release();
-                }
+                Lease offerLease = new Lease(LeaseType.Dynamic, clientIdentifier, null, request.ClientHardwareAddress, offerAddress, null, GetLeaseTime());
+                return _offers[clientIdentifier] = offerLease;
             }
-
-            Lease offerLease = new Lease(LeaseType.Dynamic, clientIdentifier, null, request.ClientHardwareAddress, offerAddress, null, GetLeaseTime());
-            return _offers[clientIdentifier] = offerLease;
+            finally
+            {
+                //remove dummy offer unless a real offer replaced it so that a client turned away can ask again
+                _offers.TryRemove(new KeyValuePair<ClientIdentifierOption, Lease>(clientIdentifier, dummyOffer));
+            }
         }
 
         internal Lease GetExistingLeaseOrOffer(DhcpMessage request)
