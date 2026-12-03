@@ -1150,7 +1150,11 @@ namespace DnsServerCore.Dhcp
                     options.Add(new DomainNameOption(_domainName));
 
                     if (request.ClientFullyQualifiedDomainName != null)
-                        options.Add(GetClientFullyQualifiedDomainNameOption(request, reservedLeaseHostName));
+                    {
+                        ClientFullyQualifiedDomainNameOption clientFqdn = GetClientFullyQualifiedDomainNameOption(request, reservedLeaseHostName);
+                        if (clientFqdn is not null)
+                            options.Add(clientFqdn);
+                    }
                 }
 
                 if (_domainSearchList is not null)
@@ -1194,7 +1198,11 @@ namespace DnsServerCore.Dhcp
                                 options.Add(new DomainNameOption(_domainName));
 
                                 if (request.ClientFullyQualifiedDomainName != null)
-                                    options.Add(GetClientFullyQualifiedDomainNameOption(request, reservedLeaseHostName));
+                                {
+                                    ClientFullyQualifiedDomainNameOption clientFqdn = GetClientFullyQualifiedDomainNameOption(request, reservedLeaseHostName);
+                                    if (clientFqdn is not null)
+                                        options.Add(clientFqdn);
+                                }
                             }
 
                             break;
