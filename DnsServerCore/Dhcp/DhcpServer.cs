@@ -560,8 +560,8 @@ namespace DnsServerCore.Dhcp
                         if (!lease.Address.Equals(request.RequestedIpAddress.Address))
                             return null; //the client's notion of its IP address is not correct; do nothing
 
-                        //remove lease since the IP address is used by someone else
-                        scope.ReleaseLease(lease);
+                        //remove lease and keep the address out of the pool since the IP address is used by someone else
+                        scope.DeclineLease(lease);
 
                         //log issue
                         _log.Write(remoteEP, "DHCP Server received DECLINE message for scope '" + scope.Name + "': " + lease.GetClientInfo() + " detected that IP address [" + lease.Address + "] is already in use.");
@@ -1380,6 +1380,7 @@ namespace DnsServerCore.Dhcp
                         foreach (KeyValuePair<string, Scope> scope in _scopes)
                         {
                             scope.Value.RemoveExpiredOffers();
+                            scope.Value.RemoveExpiredDeclines();
 
                             int expiredLeases = scope.Value.RemoveExpiredLeases();
                             if (expiredLeases > 0)
