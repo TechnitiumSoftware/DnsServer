@@ -98,6 +98,8 @@ namespace DnsServerCore.Dhcp
         //internal parameters
         const int OFFER_EXPIRY_SECONDS = 60; //1 mins offer expiry
         readonly ConcurrentDictionary<ClientIdentifierOption, Lease> _offers = new ConcurrentDictionary<ClientIdentifierOption, Lease>();
+        const int DECLINE_EXPIRY_SECONDS = 86400; //1 day declined address expiry
+        readonly ConcurrentDictionary<IPAddress, DateTime> _declinedAddresses = new ConcurrentDictionary<IPAddress, DateTime>(); //address and the time it returns to the pool
         IPAddress _lastAddressOffered;
         readonly SemaphoreSlim _lastAddressOfferedLock = new SemaphoreSlim(1, 1);
         IPAddress _interfaceAddress;
@@ -508,6 +510,9 @@ namespace DnsServerCore.Dhcp
                 if (address.Equals(offer.Value.Address))
                     return AddressStatus.FALSE;
             }
+
+            if (_declinedAddresses.TryGetValue(address, out DateTime declinedUntil) && (DateTime.UtcNow < declinedUntil))
+                return AddressStatus.FALSE;
 
             if (_pingCheckEnabled)
             {
@@ -1367,6 +1372,16 @@ namespace DnsServerCore.Dhcp
             _lastModified = DateTime.UtcNow;
         }
 
+        internal void DeclineLease(Lease lease)
+        {
+            //remove the declined offer, or else the committed lease
+            if (!_offers.TryRemove(new KeyValuePair<ClientIdentifierOption, Lease>(lease.ClientIdentifier, lease)))
+                ReleaseLease(lease);
+
+            //keep the address out of the pool since another host is using it
+            _declinedAddresses[lease.Address] = DateTime.UtcNow.AddSeconds(DECLINE_EXPIRY_SECONDS);
+        }
+
         internal void ReleaseLease(Lease lease)
         {
             _leases.TryRemove(lease.ClientIdentifier, out _);
@@ -1397,6 +1412,20 @@ namespace DnsServerCore.Dhcp
                 {
                     //offer expired
                     _offers.TryRemove(offer.Key, out _);
+                }
+            }
+        }
+
+        internal void RemoveExpiredDeclines()
+        {
+            DateTime utcNow = DateTime.UtcNow;
+
+            foreach (KeyValuePair<IPAddress, DateTime> declined in _declinedAddresses)
+            {
+                if (utcNow >= declined.Value)
+                {
+                    //declined address expired
+                    _declinedAddresses.TryRemove(declined);
                 }
             }
         }
