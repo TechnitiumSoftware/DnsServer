@@ -4,18 +4,12 @@
 
 Only the latest available version of Technitium DNS Server (i.e. `master` branch) is supported for security updates.
 
-## AI Generated Reports
+## Moratorium
 
-If you are using AI to do security audits and generating reports without giving a deep thought then please stop. Please realize that several people have already done that and you are probably just reporting duplicate issues, or security issues that do not really exist.
+I have decided to stop accepting new security reports for the current version 15.6.2. This has been done since too many AI generated reports are being submitted each day. Every new reporter runs the AI through the source code and generates roughly the same reports. 
 
-If the issue is related to DNS then make sure that it is correct as it may be just the way DNS is supposed to work. Also, reference any related RFCs that cover DNS issues to support the report.
+It is not practical to analyze and respond to each of these reports as it consumes too much time which could be used to fix already reported issues.
 
-Submit reports if you believe that you have found something credible and done through analysis of each issue in your report with verification. 
-
-I do not wish to discourage anyone from reporting security issues but it's not practical to operate if several different people everyday are sending a dozen identical AI generated reports each.
+I am committed to fix most of the reported issues in the next release. New security reports thus would be accepted only after the next release is available.
 
 Thank you for your co-operation.
-
-## Reporting a Vulnerability
-
-To report a vulnerability send an email to security@technitium.com
