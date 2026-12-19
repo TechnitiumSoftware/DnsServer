@@ -29,6 +29,8 @@ using TechnitiumLibrary.Net.Dns.ResourceRecords;
 
 namespace DnsServerCore.Dns.Zones
 {
+    using EcsEntry = KeyValuePair<NetworkAddress, ConcurrentDictionary<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>>>;
+
     class CacheZone : Zone
     {
         #region variables
@@ -389,49 +391,66 @@ namespace DnsServerCore.Dns.Zones
 
         public IReadOnlyList<DnsResourceRecord> QueryRecords(DnsResourceRecordType type, bool serveStale, bool skipSpecialCacheRecord, NetworkAddress eDnsClientSubnet, bool advancedForwardingClientSubnet)
         {
-            ConcurrentDictionary<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entries;
-
             if (eDnsClientSubnet is null)
+                return QueryEntries(_entries, type, serveStale, skipSpecialCacheRecord);
+
+            var ecsEntries = _ecsEntries;
+            if (ecsEntries is null)
+                return [];
+
+            if (advancedForwardingClientSubnet)
             {
-                entries = _entries;
-            }
-            else
-            {
-                if (_ecsEntries is null)
+                if (!ecsEntries.TryGetValue(eDnsClientSubnet, out var entries))
                     return [];
 
-                if (advancedForwardingClientSubnet)
-                {
-                    if (!_ecsEntries.TryGetValue(eDnsClientSubnet, out entries))
-                        return [];
-                }
-                else
-                {
-                    NetworkAddress selectedNetwork = null;
-                    entries = null;
+                return QueryEntries(entries, type, serveStale, skipSpecialCacheRecord);
+            }
 
-                    foreach (KeyValuePair<NetworkAddress, ConcurrentDictionary<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>>> ecsEntry in _ecsEntries)
+            // Only allocate a list when scopes overlap.
+            EcsEntry firstMatch = default;
+            List<EcsEntry> matches = null;
+
+            foreach (EcsEntry entry in ecsEntries)
+            {
+                NetworkAddress subnet = entry.Key;
+                if (subnet.PrefixLength > eDnsClientSubnet.PrefixLength)
+                    continue;
+
+                if (subnet.Equals(eDnsClientSubnet) || subnet.Contains(eDnsClientSubnet.Address))
+                {
+                    if (firstMatch.Key is null)
                     {
-                        NetworkAddress cacheSubnet = ecsEntry.Key;
-
-                        if (cacheSubnet.PrefixLength > eDnsClientSubnet.PrefixLength)
-                            continue;
-
-                        if (cacheSubnet.Equals(eDnsClientSubnet) || cacheSubnet.Contains(eDnsClientSubnet.Address))
-                        {
-                            if ((selectedNetwork is null) || (cacheSubnet.PrefixLength < selectedNetwork.PrefixLength))
-                            {
-                                selectedNetwork = cacheSubnet;
-                                entries = ecsEntry.Value;
-                            }
-                        }
+                        firstMatch = entry;
                     }
-
-                    if (entries is null)
-                        return [];
+                    else
+                    {
+                        matches ??= [firstMatch];
+                        matches.Add(entry);
+                    }
                 }
             }
 
+            if (firstMatch.Key is null)
+                return [];
+
+            if (matches is null)
+                return QueryEntries(firstMatch.Value, type, serveStale, skipSpecialCacheRecord);
+
+            // A matching subnet may only have other record types or expired records.
+            matches.Sort(static (x, y) => x.Key.PrefixLength.CompareTo(y.Key.PrefixLength));
+
+            foreach (EcsEntry entry in matches)
+            {
+                IReadOnlyList<DnsResourceRecord> records = QueryEntries(entry.Value, type, serveStale, skipSpecialCacheRecord);
+                if (records.Count > 0)
+                    return records;
+            }
+
+            return [];
+        }
+
+        private static IReadOnlyList<DnsResourceRecord> QueryEntries(ConcurrentDictionary<DnsResourceRecordType, IReadOnlyList<DnsResourceRecord>> entries, DnsResourceRecordType type, bool serveStale, bool skipSpecialCacheRecord)
+        {
             switch (type)
             {
                 case DnsResourceRecordType.DS:
