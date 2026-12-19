@@ -436,8 +436,8 @@ namespace DnsServerCore.Dns.Zones
             if (matches is null)
                 return QueryEntries(firstMatch.Value, type, serveStale, skipSpecialCacheRecord);
 
-            // A matching subnet may only have other record types or expired records.
-            matches.Sort(static (x, y) => x.Key.PrefixLength.CompareTo(y.Key.PrefixLength));
+            // Try the longest matching scope first (RFC 7871, section 7.3.2).
+            matches.Sort(static (x, y) => y.Key.PrefixLength.CompareTo(x.Key.PrefixLength));
 
             foreach (EcsEntry entry in matches)
             {

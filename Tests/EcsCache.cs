@@ -38,6 +38,20 @@ try
     Add("fallback.test", client, 24, address).ResetExpiry(0);
     Check("fallback.test", client, other);
 
+    Add("narrow-first.test", client, 24, address);
+    Add("narrow-first.test", neighbor, 16, other);
+    CheckLongestMatch("narrow-first.test");
+
+    Add("wide-first.test", neighbor, 16, other);
+    Add("wide-first.test", client, 24, address);
+    CheckLongestMatch("wide-first.test");
+
+    void CheckLongestMatch(string name)
+    {
+        Check(name, client, address);
+        Check(name, neighbor, other);
+    }
+
     DnsResourceRecord Add(string name, IPAddress source, byte scope, DnsResourceRecordData data)
     {
         var type = data is DnsARecordData ? DnsResourceRecordType.A : DnsResourceRecordType.AAAA;
