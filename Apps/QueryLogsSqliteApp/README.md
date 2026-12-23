@@ -75,9 +75,6 @@ The example below matches the shipped `dnsApp.config` values, which enable 7-day
   "enableVacuum": false,
   "useInMemoryDb": false,
   "databaseType": "sqlite",
-  "libsqlUrl": "",
-  "libsqlAuthToken": "",
-  "libsqlConnectionString": "",
   "sqliteDbPath": "querylogs.db",
   "connectionString": "Data Source='{sqliteDbPath}'; Cache=Shared;"
 }
@@ -91,14 +88,10 @@ The example below matches the shipped `dnsApp.config` values, which enable 7-day
   "maxQueueSize": 200000,
   "maxLogDays": 7,
   "maxLogRecords": 10000,
-  "enableVacuum": false,
-  "useInMemoryDb": false,
   "databaseType": "libsql",
-  "libsqlUrl": "libsql://your-db-name-your-org.turso.io",
-  "libsqlAuthToken": "your-turso-auth-token",
-  "libsqlConnectionString": "",
-  "sqliteDbPath": "querylogs.db",
-  "connectionString": "Data Source='{sqliteDbPath}'; Cache=Shared;"
+  "libsqlUrl": "HTTP_URL_WITH_PORT",
+  "libsqlAuthToken": "PRIVATE_KEY_SIGNED_JWT",
+  "libsqlConnectionString": ""
 }
 ```
 
