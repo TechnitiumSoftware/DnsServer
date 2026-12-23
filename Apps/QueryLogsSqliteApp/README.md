@@ -1,13 +1,14 @@
 # Query Logs SQLite App
 
-A DNS App for Technitium DNS Server that logs DNS queries to a SQLite database.
+A DNS App for Technitium DNS Server that logs DNS queries to a SQLite database or a libSQL (Turso) database server.
 
 ## Overview
 
 - **Async logging** – writes log entries through a bounded queue
 - **Cleanup support** – prunes old records by age/count
-- **Optional in-memory mode** – can use an in-memory database
-- **Vacuum support** – can vacuum after cleanup when enabled
+- **Optional in-memory mode** – can use an in-memory database (SQLite only)
+- **Vacuum support** – can vacuum after cleanup when enabled (SQLite only)
+- **SQLite or libSQL backend** – use a local SQLite database file or a remote libSQL server such as Turso
 
 ## Integration / extension points
 
@@ -52,14 +53,18 @@ The database table stores values for some fields in numeric format. The fields a
 | `maxQueueSize` | number | `200000` | Size of the bounded log queue. |
 | `maxLogDays` | number | `0` | Maximum age of retained logs (days). `0` disables age-based cleanup. |
 | `maxLogRecords` | number | `0` | Maximum number of retained log records. `0` disables count-based cleanup. |
-| `enableVacuum` | boolean | `false` | Runs `VACUUM` after cleanup when records were deleted. |
-| `useInMemoryDb` | boolean | `false` | Uses an in-memory SQLite database. |
-| `sqliteDbPath` | string | `querylogs.db` | Path to the SQLite database file. |
-| `connectionString` | string | `Data Source='{sqliteDbPath}'; Cache=Shared;` | SQLite connection string template. |
+| `enableVacuum` | boolean | `false` | Runs `VACUUM` after cleanup when records were deleted. Only used with the `sqlite` database type. |
+| `useInMemoryDb` | boolean | `false` | Uses an in-memory SQLite database. Only used with the `sqlite` database type. |
+| `databaseType` | string | `sqlite` | Database backend to use: `sqlite` for a local SQLite database file or `libsql` for a libSQL server (e.g. Turso). |
+| `sqliteDbPath` | string | `querylogs.db` | Path to the SQLite database file. Used when `databaseType` is `sqlite`. |
+| `connectionString` | string | `Data Source='{sqliteDbPath}'; Cache=Shared;` | SQLite connection string template. Used when `databaseType` is `sqlite`. |
+| `libsqlUrl` | string | `""` | URL of the libSQL server, e.g. `libsql://your-db-org.turso.io` or `http://127.0.0.1:8080` for a self-hosted libSQL server. Used when `databaseType` is `libsql`. |
+| `libsqlAuthToken` | string | `""` | Auth token for the libSQL server. Optional for servers that do not require authentication. Used when `databaseType` is `libsql`. |
+| `libsqlConnectionString` | string | `""` | Optional full libSQL connection string that overrides `libsqlUrl` and `libsqlAuthToken` (e.g. for embedded replicas with `Data Source=local.db;SyncUrl=...;AuthToken=...`). Used when `databaseType` is `libsql`. |
 
 The example below matches the shipped `dnsApp.config` values, which enable 7-day and 10,000-record cleanup by default in the distributed package.
 
-### Example
+### Example (SQLite)
 
 ```json
 {
@@ -69,26 +74,54 @@ The example below matches the shipped `dnsApp.config` values, which enable 7-day
   "maxLogRecords": 10000,
   "enableVacuum": false,
   "useInMemoryDb": false,
+  "databaseType": "sqlite",
+  "libsqlUrl": "",
+  "libsqlAuthToken": "",
+  "libsqlConnectionString": "",
   "sqliteDbPath": "querylogs.db",
   "connectionString": "Data Source='{sqliteDbPath}'; Cache=Shared;"
 }
 ```
 
+### Example (Turso / libSQL server)
+
+```json
+{
+  "enableLogging": true,
+  "maxQueueSize": 200000,
+  "maxLogDays": 7,
+  "maxLogRecords": 10000,
+  "enableVacuum": false,
+  "useInMemoryDb": false,
+  "databaseType": "libsql",
+  "libsqlUrl": "libsql://your-db-name-your-org.turso.io",
+  "libsqlAuthToken": "your-turso-auth-token",
+  "libsqlConnectionString": "",
+  "sqliteDbPath": "querylogs.db",
+  "connectionString": "Data Source='{sqliteDbPath}'; Cache=Shared;"
+}
+```
+
+For a self-hosted libSQL server, set `libsqlUrl` to its HTTP address, for example `http://127.0.0.1:8080`. The `libsql://` scheme is converted to `https://` automatically.
+
 ## Runtime behavior
 
 1. Queries are buffered in a bounded channel.
-2. A background consumer thread bulk inserts records into SQLite.
+2. A background consumer thread bulk inserts records into the configured database (SQLite or libSQL).
 3. A periodic cleanup timer removes old records.
-4. If `enableVacuum` is enabled and cleanup deleted records, the database is vacuumed.
+4. If `enableVacuum` is enabled and cleanup deleted records, the database is vacuumed (SQLite only).
 
 ## Risks / operational notes
 
 - Queue overflow drops writes (`DropWrite` behavior).
 - SQLite write contention can affect high traffic deployments.
+- Remote libSQL writes incur a network round trip per statement and are subject to server latency and limits.
+- `enableVacuum` and `useInMemoryDb` only apply to the `sqlite` database type. Remote libSQL servers do not support `VACUUM`.
 - In-memory mode does not persist across restarts.
 
 ## Troubleshooting
 
 - Confirm the database path is writable.
 - Confirm `connectionString` still contains the `{sqliteDbPath}` token.
-- Check server logs for SQLite errors if logging stops.
+- For libSQL, confirm `libsqlUrl` is reachable and `libsqlAuthToken` is valid.
+- Check server logs for SQLite/libSQL errors if logging stops.

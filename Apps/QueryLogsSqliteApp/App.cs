@@ -19,8 +19,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using DnsServerCore.ApplicationCommon;
 using Microsoft.Data.Sqlite;
+using Nelknet.LibSQL.Data;
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Data.Common;
 using System.Globalization;
 using System.IO;
@@ -41,6 +43,8 @@ namespace QueryLogsSqlite
 
         readonly static JsonDocumentOptions _jsonParseOptions = new JsonDocumentOptions() { CommentHandling = JsonCommentHandling.Skip };
 
+        const string TIMESTAMP_FORMAT = "yyyy-MM-dd HH:mm:ss.FFFFFFF";
+
         IDnsServer? _dnsServer;
 
         bool _enableLogging;
@@ -49,6 +53,7 @@ namespace QueryLogsSqlite
         int _maxLogRecords;
         bool _enableVacuum;
         bool _useInMemoryDb;
+        DatabaseEngine _databaseEngine;
         string? _connectionString;
 
         SqliteConnection? _inMemoryConnection;
@@ -74,7 +79,7 @@ namespace QueryLogsSqlite
             {
                 try
                 {
-                    await using (SqliteConnection connection = new SqliteConnection(_connectionString))
+                    await using (DbConnection connection = CreateConnection())
                     {
                         await connection.OpenAsync();
 
@@ -84,7 +89,7 @@ namespace QueryLogsSqlite
                         {
                             int totalRecords;
 
-                            await using (SqliteCommand command = connection.CreateCommand())
+                            await using (DbCommand command = connection.CreateCommand())
                             {
                                 command.CommandText = "SELECT Count(*) FROM dns_logs;";
 
@@ -103,11 +108,11 @@ namespace QueryLogsSqlite
                         {
                             int recordsToRemove;
 
-                            await using (SqliteCommand command = connection.CreateCommand())
+                            await using (DbCommand command = connection.CreateCommand())
                             {
                                 command.CommandText = "SELECT Count(*) FROM dns_logs WHERE timestamp < @timestamp;";
 
-                                command.Parameters.AddWithValue("@timestamp", DateTime.UtcNow.AddDays(_maxLogDays * -1));
+                                AddParameter(command, "@timestamp", DbType.String, DateTime.UtcNow.AddDays(_maxLogDays * -1).ToString(TIMESTAMP_FORMAT, CultureInfo.InvariantCulture));
 
                                 recordsToRemove = Convert.ToInt32(await command.ExecuteScalarAsync());
                             }
@@ -127,7 +132,7 @@ namespace QueryLogsSqlite
                             {
                                 batchToRemove = Math.Min(recordsToRemove, BULK_REMOVE_COUNT);
 
-                                await using (SqliteCommand command = connection.CreateCommand())
+                                await using (DbCommand command = connection.CreateCommand())
                                 {
                                     command.CommandText = $"DELETE FROM dns_logs WHERE dlid IN (SELECT dlid FROM dns_logs ORDER BY dlid LIMIT {batchToRemove});";
 
@@ -138,9 +143,10 @@ namespace QueryLogsSqlite
                             }
                         }
 
-                        if (_enableVacuum && doVacuum)
+                        // VACUUM is only supported on standard SQLite databases. Remote libSQL servers do not support it.
+                        if (_enableVacuum && doVacuum && (_databaseEngine == DatabaseEngine.Sqlite))
                         {
-                            await using (SqliteCommand command = connection.CreateCommand())
+                            await using (DbCommand command = connection.CreateCommand())
                             {
                                 command.CommandText = "VACUUM;";
 
@@ -197,6 +203,24 @@ namespace QueryLogsSqlite
         #endregion
 
         #region private
+
+        private DbConnection CreateConnection()
+        {
+            if (_databaseEngine == DatabaseEngine.LibSQL)
+                return new LibSQLConnection(_connectionString!);
+
+            return new SqliteConnection(_connectionString!);
+        }
+
+        private static DbParameter AddParameter(DbCommand command, string name, DbType dbType, object? value)
+        {
+            DbParameter parameter = command.CreateParameter();
+            parameter.ParameterName = name;
+            parameter.DbType = dbType;
+            parameter.Value = value ?? DBNull.Value;
+            command.Parameters.Add(parameter);
+            return parameter;
+        }
 
         private void StartNewChannel(int maxQueueSize)
         {
@@ -256,30 +280,31 @@ namespace QueryLogsSqlite
         {
             try
             {
-                await using (SqliteConnection connection = new SqliteConnection(_connectionString))
+                await using (DbConnection connection = CreateConnection())
                 {
                     await connection.OpenAsync();
 
                     await using (DbTransaction transaction = await connection.BeginTransactionAsync())
                     {
-                        await using (SqliteCommand command = connection.CreateCommand())
+                        await using (DbCommand command = connection.CreateCommand())
                         {
+                            command.Transaction = transaction;
                             command.CommandText = "INSERT INTO dns_logs (timestamp, client_ip, protocol, response_type, response_rtt, rcode, qname, qtype, qclass, answer) VALUES (@timestamp, @client_ip, @protocol, @response_type, @response_rtt, @rcode, @qname, @qtype, @qclass, @answer);";
 
-                            SqliteParameter paramTimestamp = command.Parameters.Add("@timestamp", SqliteType.Text);
-                            SqliteParameter paramClientIp = command.Parameters.Add("@client_ip", SqliteType.Text);
-                            SqliteParameter paramProtocol = command.Parameters.Add("@protocol", SqliteType.Integer);
-                            SqliteParameter paramResponseType = command.Parameters.Add("@response_type", SqliteType.Integer);
-                            SqliteParameter paramResponseRtt = command.Parameters.Add("@response_rtt", SqliteType.Real);
-                            SqliteParameter paramRcode = command.Parameters.Add("@rcode", SqliteType.Integer);
-                            SqliteParameter paramQname = command.Parameters.Add("@qname", SqliteType.Text);
-                            SqliteParameter paramQtype = command.Parameters.Add("@qtype", SqliteType.Integer);
-                            SqliteParameter paramQclass = command.Parameters.Add("@qclass", SqliteType.Integer);
-                            SqliteParameter paramAnswer = command.Parameters.Add("@answer", SqliteType.Text);
+                            DbParameter paramTimestamp = AddParameter(command, "@timestamp", DbType.String, null);
+                            DbParameter paramClientIp = AddParameter(command, "@client_ip", DbType.String, null);
+                            DbParameter paramProtocol = AddParameter(command, "@protocol", DbType.Int32, null);
+                            DbParameter paramResponseType = AddParameter(command, "@response_type", DbType.Int32, null);
+                            DbParameter paramResponseRtt = AddParameter(command, "@response_rtt", DbType.Double, null);
+                            DbParameter paramRcode = AddParameter(command, "@rcode", DbType.Int32, null);
+                            DbParameter paramQname = AddParameter(command, "@qname", DbType.String, null);
+                            DbParameter paramQtype = AddParameter(command, "@qtype", DbType.Int32, null);
+                            DbParameter paramQclass = AddParameter(command, "@qclass", DbType.Int32, null);
+                            DbParameter paramAnswer = AddParameter(command, "@answer", DbType.String, null);
 
                             foreach (LogEntry log in logs)
                             {
-                                paramTimestamp.Value = log.Timestamp.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture);
+                                paramTimestamp.Value = log.Timestamp.ToString(TIMESTAMP_FORMAT, CultureInfo.InvariantCulture);
                                 paramClientIp.Value = log.RemoteEP.Address.ToString();
                                 paramProtocol.Value = (int)log.Protocol;
 
@@ -377,19 +402,22 @@ namespace QueryLogsSqlite
             _enableVacuum = jsonConfig.GetPropertyValue("enableVacuum", false);
             _useInMemoryDb = jsonConfig.GetPropertyValue("useInMemoryDb", false);
 
-            if (_useInMemoryDb)
+            string databaseType = jsonConfig.GetPropertyValue("databaseType", "sqlite");
+
+            if (databaseType.Equals("sqlite", StringComparison.OrdinalIgnoreCase))
             {
-                if (_inMemoryConnection is null)
-                {
-                    SqliteConnection.ClearAllPools(); //close db file, if any
-
-                    _connectionString = "Data Source=QueryLogs;Mode=Memory;Cache=Shared";
-
-                    _inMemoryConnection = new SqliteConnection(_connectionString);
-                    await _inMemoryConnection.OpenAsync();
-                }
+                _databaseEngine = DatabaseEngine.Sqlite;
+            }
+            else if (databaseType.Equals("libsql", StringComparison.OrdinalIgnoreCase))
+            {
+                _databaseEngine = DatabaseEngine.LibSQL;
             }
             else
+            {
+                throw new InvalidOperationException($"Invalid 'databaseType' value '{databaseType}'. Supported values are 'sqlite' and 'libsql'.");
+            }
+
+            if (_databaseEngine == DatabaseEngine.LibSQL)
             {
                 if (_inMemoryConnection is not null)
                 {
@@ -397,25 +425,75 @@ namespace QueryLogsSqlite
                     _inMemoryConnection = null;
                 }
 
-                string sqliteDbPath = jsonConfig.GetPropertyValue("sqliteDbPath", "querylogs.db");
-                string connectionString = jsonConfig.GetPropertyValue("connectionString", "Data Source='{sqliteDbPath}'; Cache=Shared;");
+                string libsqlConnectionString = jsonConfig.GetPropertyValue("libsqlConnectionString", "");
 
-                if (!Path.IsPathRooted(sqliteDbPath))
-                    sqliteDbPath = Path.Combine(_dnsServer.ApplicationFolder, sqliteDbPath);
+                if (string.IsNullOrWhiteSpace(libsqlConnectionString))
+                {
+                    string libsqlUrl = jsonConfig.GetPropertyValue("libsqlUrl", "");
 
-                connectionString = connectionString.Replace("{sqliteDbPath}", sqliteDbPath);
+                    if (string.IsNullOrWhiteSpace(libsqlUrl))
+                        throw new InvalidOperationException("The 'libsqlUrl' config option is required when 'databaseType' is set to 'libsql'.");
 
-                if ((_connectionString is not null) && !_connectionString.Equals(connectionString, StringComparison.Ordinal))
-                    SqliteConnection.ClearAllPools(); //close previous db file
+                    string libsqlAuthToken = jsonConfig.GetPropertyValue("libsqlAuthToken", "");
 
-                _connectionString = connectionString;
+                    LibSQLConnectionStringBuilder builder = new LibSQLConnectionStringBuilder
+                    {
+                        DataSource = libsqlUrl
+                    };
+
+                    if (!string.IsNullOrWhiteSpace(libsqlAuthToken))
+                        builder.AuthToken = libsqlAuthToken;
+
+                    libsqlConnectionString = builder.ConnectionString;
+                }
+
+                if (_connectionString is not null)
+                    SqliteConnection.ClearAllPools(); //close previous sqlite db file, if any
+
+                _connectionString = libsqlConnectionString;
+            }
+            else
+            {
+                if (_useInMemoryDb)
+                {
+                    if (_inMemoryConnection is null)
+                    {
+                        SqliteConnection.ClearAllPools(); //close db file, if any
+
+                        _connectionString = "Data Source=QueryLogs;Mode=Memory;Cache=Shared";
+
+                        _inMemoryConnection = new SqliteConnection(_connectionString);
+                        await _inMemoryConnection.OpenAsync();
+                    }
+                }
+                else
+                {
+                    if (_inMemoryConnection is not null)
+                    {
+                        await _inMemoryConnection.DisposeAsync();
+                        _inMemoryConnection = null;
+                    }
+
+                    string sqliteDbPath = jsonConfig.GetPropertyValue("sqliteDbPath", "querylogs.db");
+                    string connectionString = jsonConfig.GetPropertyValue("connectionString", "Data Source='{sqliteDbPath}'; Cache=Shared;");
+
+                    if (!Path.IsPathRooted(sqliteDbPath))
+                        sqliteDbPath = Path.Combine(_dnsServer.ApplicationFolder, sqliteDbPath);
+
+                    connectionString = connectionString.Replace("{sqliteDbPath}", sqliteDbPath);
+
+                    if ((_connectionString is not null) && !_connectionString.Equals(connectionString, StringComparison.Ordinal))
+                        SqliteConnection.ClearAllPools(); //close previous db file
+
+                    _connectionString = connectionString;
+                }
             }
 
-            await using (SqliteConnection connection = new SqliteConnection(_connectionString))
+            await using (DbConnection connection = CreateConnection())
             {
                 await connection.OpenAsync();
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = @"
 CREATE TABLE IF NOT EXISTS dns_logs
@@ -438,7 +516,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
 
                 try
                 {
-                    await using (SqliteCommand command = connection.CreateCommand())
+                    await using (DbCommand command = connection.CreateCommand())
                     {
                         command.CommandText = "ALTER TABLE dns_logs ADD COLUMN response_rtt REAL;";
                         await command.ExecuteNonQueryAsync();
@@ -447,79 +525,79 @@ CREATE TABLE IF NOT EXISTS dns_logs
                 catch
                 { }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_timestamp ON dns_logs (timestamp);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_client_ip ON dns_logs (client_ip);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_protocol ON dns_logs (protocol);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_response_type ON dns_logs (response_type);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_rcode ON dns_logs (rcode);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_qname ON dns_logs (qname);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_qtype ON dns_logs (qtype);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_qclass ON dns_logs (qclass);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_timestamp_client_ip ON dns_logs (timestamp, client_ip);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_timestamp_qname ON dns_logs (timestamp, qname);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_client_qname ON dns_logs (client_ip, qname);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_query ON dns_logs (qname, qtype);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_all ON dns_logs (timestamp, client_ip, protocol, response_type, rcode, qname, qtype, qclass);";
                     await command.ExecuteNonQueryAsync();
@@ -561,6 +639,13 @@ CREATE TABLE IF NOT EXISTS dns_logs
             if (!jsonConfig.TryGetProperty("maxQueueSize", out _))
             {
                 config = config.Replace("\"maxLogDays\"", "\"maxQueueSize\": 200000,\r\n  \"maxLogDays\"");
+
+                await File.WriteAllTextAsync(Path.Combine(dnsServer.ApplicationFolder, "dnsApp.config"), config);
+            }
+
+            if (!jsonConfig.TryGetProperty("databaseType", out _))
+            {
+                config = config.Replace("\"useInMemoryDb\"", "\"databaseType\": \"sqlite\",\r\n  \"libsqlUrl\": \"\",\r\n  \"libsqlAuthToken\": \"\",\r\n  \"libsqlConnectionString\": \"\",\r\n  \"useInMemoryDb\"");
 
                 await File.WriteAllTextAsync(Path.Combine(dnsServer.ApplicationFolder, "dnsApp.config"), config);
             }
@@ -624,43 +709,18 @@ CREATE TABLE IF NOT EXISTS dns_logs
             if (!string.IsNullOrEmpty(whereClause))
                 whereClause = whereClause.Substring(0, whereClause.Length - 5);
 
-            await using (SqliteConnection connection = new SqliteConnection(_connectionString))
+            await using (DbConnection connection = CreateConnection())
             {
                 await connection.OpenAsync();
 
                 //find total entries
                 long totalEntries;
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = "SELECT Count(*) FROM dns_logs" + (string.IsNullOrEmpty(whereClause) ? ";" : " WHERE " + whereClause + ";");
 
-                    if (start is not null)
-                        command.Parameters.AddWithValue("@start", start);
-
-                    if (end is not null)
-                        command.Parameters.AddWithValue("@end", end);
-
-                    if (clientIpAddress is not null)
-                        command.Parameters.AddWithValue("@client_ip", clientIpAddress.ToString());
-
-                    if (protocol is not null)
-                        command.Parameters.AddWithValue("@protocol", (byte)protocol);
-
-                    if (responseType is not null)
-                        command.Parameters.AddWithValue("@response_type", (byte)responseType);
-
-                    if (rcode is not null)
-                        command.Parameters.AddWithValue("@rcode", (byte)rcode);
-
-                    if (qname is not null)
-                        command.Parameters.AddWithValue("@qname", qname);
-
-                    if (qtype is not null)
-                        command.Parameters.AddWithValue("@qtype", (ushort)qtype);
-
-                    if (qclass is not null)
-                        command.Parameters.AddWithValue("@qclass", (ushort)qclass);
+                    AddQueryParameters(command, start, end, clientIpAddress, protocol, responseType, rcode, qname, qtype, qclass);
 
                     totalEntries = Convert.ToInt64(await command.ExecuteScalarAsync());
                 }
@@ -676,7 +736,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
 
                 List<DnsLogEntry> entries = new List<DnsLogEntry>(entriesPerPage);
 
-                await using (SqliteCommand command = connection.CreateCommand())
+                await using (DbCommand command = connection.CreateCommand())
                 {
                     command.CommandText = @"
 SELECT
@@ -697,39 +757,14 @@ FROM
 ORDER BY dlid" + (descendingOrder ? " DESC" : "") + @"
 LIMIT @limit OFFSET @offset";
 
-                    command.Parameters.AddWithValue("@limit", entriesPerPage);
-                    command.Parameters.AddWithValue("@offset", offset);
+                    AddParameter(command, "@limit", DbType.Int32, entriesPerPage);
+                    AddParameter(command, "@offset", DbType.Int64, offset);
 
-                    if (start is not null)
-                        command.Parameters.AddWithValue("@start", start);
-
-                    if (end is not null)
-                        command.Parameters.AddWithValue("@end", end);
-
-                    if (clientIpAddress is not null)
-                        command.Parameters.AddWithValue("@client_ip", clientIpAddress.ToString());
-
-                    if (protocol is not null)
-                        command.Parameters.AddWithValue("@protocol", (byte)protocol);
-
-                    if (responseType is not null)
-                        command.Parameters.AddWithValue("@response_type", (byte)responseType);
-
-                    if (rcode is not null)
-                        command.Parameters.AddWithValue("@rcode", (byte)rcode);
-
-                    if (qname is not null)
-                        command.Parameters.AddWithValue("@qname", qname);
-
-                    if (qtype is not null)
-                        command.Parameters.AddWithValue("@qtype", (ushort)qtype);
-
-                    if (qclass is not null)
-                        command.Parameters.AddWithValue("@qclass", (ushort)qclass);
+                    AddQueryParameters(command, start, end, clientIpAddress, protocol, responseType, rcode, qname, qtype, qclass);
 
                     long rowNumber = descendingOrder ? totalEntries - offset : offset + 1;
 
-                    await using (SqliteDataReader reader = await command.ExecuteReaderAsync())
+                    await using (DbDataReader reader = await command.ExecuteReaderAsync())
                     {
                         while (await reader.ReadAsync())
                         {
@@ -754,7 +789,7 @@ LIMIT @limit OFFSET @offset";
                             else
                                 answer = reader.GetString(10);
 
-                            entries.Add(new DnsLogEntry(rowNumber, reader.GetDateTime(1), IPAddress.Parse(reader.GetString(2)), (DnsTransportProtocol)reader.GetByte(3), (DnsServerResponseType)reader.GetByte(4), responseRtt, (DnsResponseCode)reader.GetByte(6), question, answer));
+                            entries.Add(new DnsLogEntry(rowNumber, DateTime.ParseExact(reader.GetString(1), TIMESTAMP_FORMAT, CultureInfo.InvariantCulture), IPAddress.Parse(reader.GetString(2)), (DnsTransportProtocol)reader.GetByte(3), (DnsServerResponseType)reader.GetByte(4), responseRtt, (DnsResponseCode)reader.GetByte(6), question, answer));
 
                             if (descendingOrder)
                                 rowNumber--;
@@ -770,12 +805,52 @@ LIMIT @limit OFFSET @offset";
 
         #endregion
 
+        #region private
+
+        private static void AddQueryParameters(DbCommand command, DateTime? start, DateTime? end, IPAddress? clientIpAddress, DnsTransportProtocol? protocol, DnsServerResponseType? responseType, DnsResponseCode? rcode, string? qname, DnsResourceRecordType? qtype, DnsClass? qclass)
+        {
+            if (start is not null)
+                AddParameter(command, "@start", DbType.String, start.Value.ToString(TIMESTAMP_FORMAT, CultureInfo.InvariantCulture));
+
+            if (end is not null)
+                AddParameter(command, "@end", DbType.String, end.Value.ToString(TIMESTAMP_FORMAT, CultureInfo.InvariantCulture));
+
+            if (clientIpAddress is not null)
+                AddParameter(command, "@client_ip", DbType.String, clientIpAddress.ToString());
+
+            if (protocol is not null)
+                AddParameter(command, "@protocol", DbType.Int32, (byte)protocol);
+
+            if (responseType is not null)
+                AddParameter(command, "@response_type", DbType.Int32, (byte)responseType);
+
+            if (rcode is not null)
+                AddParameter(command, "@rcode", DbType.Int32, (byte)rcode);
+
+            if (qname is not null)
+                AddParameter(command, "@qname", DbType.String, qname);
+
+            if (qtype is not null)
+                AddParameter(command, "@qtype", DbType.Int32, (ushort)qtype);
+
+            if (qclass is not null)
+                AddParameter(command, "@qclass", DbType.Int32, (ushort)qclass);
+        }
+
+        #endregion
+
         #region properties
 
         public string Description
-        { get { return "Logs all incoming DNS requests and their responses in a Sqlite database that can be queried from the DNS Server web console."; } }
+        { get { return "Logs all incoming DNS requests and their responses in a SQLite or libSQL (Turso) database that can be queried from the DNS Server web console."; } }
 
         #endregion
+
+        enum DatabaseEngine
+        {
+            Sqlite,
+            LibSQL
+        }
 
         readonly struct LogEntry
         {
