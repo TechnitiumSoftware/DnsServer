@@ -27,6 +27,7 @@ using System.Data.Common;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Channels;
@@ -57,6 +58,7 @@ namespace QueryLogsSqlite
         string? _connectionString;
 
         SqliteConnection? _inMemoryConnection;
+        readonly Lazy<HttpClient> _libSqlHttpClient = new Lazy<HttpClient>(CreateLibSqlHttpClient);
 
         Channel<LogEntry>? _channel;
         ChannelWriter<LogEntry>? _channelWriter;
@@ -89,7 +91,7 @@ namespace QueryLogsSqlite
                         {
                             int totalRecords;
 
-                            await using (DbCommand command = connection.CreateCommand())
+                            await using (DbCommand command = CreateCommand(connection))
                             {
                                 command.CommandText = "SELECT Count(*) FROM dns_logs;";
 
@@ -108,7 +110,7 @@ namespace QueryLogsSqlite
                         {
                             int recordsToRemove;
 
-                            await using (DbCommand command = connection.CreateCommand())
+                            await using (DbCommand command = CreateCommand(connection))
                             {
                                 command.CommandText = "SELECT Count(*) FROM dns_logs WHERE timestamp < @timestamp;";
 
@@ -132,7 +134,7 @@ namespace QueryLogsSqlite
                             {
                                 batchToRemove = Math.Min(recordsToRemove, BULK_REMOVE_COUNT);
 
-                                await using (DbCommand command = connection.CreateCommand())
+                                await using (DbCommand command = CreateCommand(connection))
                                 {
                                     command.CommandText = $"DELETE FROM dns_logs WHERE dlid IN (SELECT dlid FROM dns_logs ORDER BY dlid LIMIT {batchToRemove});";
 
@@ -146,7 +148,7 @@ namespace QueryLogsSqlite
                         // VACUUM is only supported on standard SQLite databases. Remote libSQL servers do not support it.
                         if (_enableVacuum && doVacuum && (_databaseEngine == DatabaseEngine.Sqlite))
                         {
-                            await using (DbCommand command = connection.CreateCommand())
+                            await using (DbCommand command = CreateCommand(connection))
                             {
                                 command.CommandText = "VACUUM;";
 
@@ -196,6 +198,9 @@ namespace QueryLogsSqlite
 
             SqliteConnection.ClearAllPools(); //close db file
 
+            if (_libSqlHttpClient.IsValueCreated)
+                _libSqlHttpClient.Value.Dispose();
+
             _disposed = true;
             GC.SuppressFinalize(this);
         }
@@ -204,12 +209,41 @@ namespace QueryLogsSqlite
 
         #region private
 
+        private static HttpClient CreateLibSqlHttpClient()
+        {
+            SocketsHttpHandler handler = new SocketsHttpHandler
+            {
+                ConnectTimeout = TimeSpan.FromSeconds(15),
+                PooledConnectionLifetime = TimeSpan.FromMinutes(15),
+                UseCookies = false
+            };
+
+            HttpClient httpClient = new HttpClient(handler)
+            {
+                Timeout = TimeSpan.FromMinutes(5)
+            };
+
+            httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Nelknet.LibSQL/1.0");
+            return httpClient;
+        }
+
         private DbConnection CreateConnection()
         {
             if (_databaseEngine == DatabaseEngine.LibSQL)
-                return new LibSQLConnection(_connectionString!);
+                return new LibSQLConnection(_connectionString!, _libSqlHttpClient.Value);
 
             return new SqliteConnection(_connectionString!);
+        }
+
+        private DbCommand CreateCommand(DbConnection connection)
+        {
+            DbCommand command = connection.CreateCommand();
+
+            // Remote libSQL requests use a longer timeout configured on the app's HttpClient instead of the provider's 30 second command timeout.
+            if (_databaseEngine == DatabaseEngine.LibSQL)
+                command.CommandTimeout = 0;
+
+            return command;
         }
 
         private static DbParameter AddParameter(DbCommand command, string name, DbType dbType, object? value)
@@ -276,6 +310,93 @@ namespace QueryLogsSqlite
             _channel?.Writer.TryComplete();
         }
 
+        private object?[] GetInsertValues(LogEntry log)
+        {
+            DnsServerResponseType responseType;
+
+            if (log.Response.Tag == null)
+                responseType = DnsServerResponseType.Recursive;
+            else
+                responseType = (DnsServerResponseType)log.Response.Tag;
+
+            double? responseRtt = null;
+            if ((responseType == DnsServerResponseType.Recursive) && (log.Response.Metadata is not null))
+                responseRtt = log.Response.Metadata.RoundTripTime;
+
+            string? qname = null;
+            int? qtype = null;
+            int? qclass = null;
+
+            if (log.Request.Question.Count > 0)
+            {
+                DnsQuestionRecord query = log.Request.Question[0];
+
+                qname = query.Name.ToLowerInvariant();
+                qtype = (int)query.Type;
+                qclass = (int)query.Class;
+            }
+
+            string? answer;
+
+            if (log.Response.Answer.Count == 0)
+            {
+                if (log.Response.Truncation)
+                    answer = "[TRUNCATED]";
+                else
+                    answer = null;
+            }
+            else if ((log.Response.Answer.Count > 2) && log.Response.IsZoneTransfer)
+            {
+                answer = "[ZONE TRANSFER]";
+            }
+            else
+            {
+                answer = null;
+
+                foreach (DnsResourceRecord record in log.Response.Answer)
+                {
+                    if (answer is null)
+                        answer = record.Type.ToString() + " " + record.RDATA.ToString();
+                    else
+                        answer += ", " + record.Type.ToString() + " " + record.RDATA.ToString();
+                }
+            }
+
+            return new object?[]
+            {
+                _dnsServer?.ServerDomain,
+                log.Timestamp.ToString(TIMESTAMP_FORMAT, CultureInfo.InvariantCulture),
+                log.RemoteEP.Address.ToString(),
+                (int)log.Protocol,
+                (int)responseType,
+                responseRtt,
+                (int)log.Response.RCODE,
+                qname,
+                qtype,
+                qclass,
+                answer
+            };
+        }
+
+        private static string ToSqlLiteral(object? value)
+        {
+            if (value is null || value is DBNull)
+                return "NULL";
+
+            if (value is string str)
+                return "'" + str.Replace("'", "''") + "'";
+
+            if (value is double dbl)
+            {
+                if (double.IsNaN(dbl) || double.IsInfinity(dbl))
+                    return "NULL";
+
+                return dbl.ToString("R", CultureInfo.InvariantCulture);
+            }
+
+            return Convert.ToString(value, CultureInfo.InvariantCulture) ?? "NULL";
+        }
+
         private async Task BulkInsertLogsAsync(List<LogEntry> logs)
         {
             try
@@ -284,94 +405,60 @@ namespace QueryLogsSqlite
                 {
                     await connection.OpenAsync();
 
-                    await using (DbTransaction transaction = await connection.BeginTransactionAsync())
+                    if (_databaseEngine == DatabaseEngine.LibSQL)
                     {
-                        await using (DbCommand command = connection.CreateCommand())
+                        // Send the whole batch as a single Hrana transactional batch request to avoid one HTTP round trip per row.
+                        List<string> statements = new List<string>(logs.Count);
+
+                        foreach (LogEntry log in logs)
                         {
-                            command.Transaction = transaction;
-                            command.CommandText = "INSERT INTO dns_logs (server, timestamp, client_ip, protocol, response_type, response_rtt, rcode, qname, qtype, qclass, answer) VALUES (@server, @timestamp, @client_ip, @protocol, @response_type, @response_rtt, @rcode, @qname, @qtype, @qclass, @answer);";
+                            object?[] values = GetInsertValues(log);
+                            string[] literals = new string[values.Length];
 
-                            DbParameter paramServer = AddParameter(command, "@server", DbType.String, null);
-                            DbParameter paramTimestamp = AddParameter(command, "@timestamp", DbType.String, null);
-                            DbParameter paramClientIp = AddParameter(command, "@client_ip", DbType.String, null);
-                            DbParameter paramProtocol = AddParameter(command, "@protocol", DbType.Int32, null);
-                            DbParameter paramResponseType = AddParameter(command, "@response_type", DbType.Int32, null);
-                            DbParameter paramResponseRtt = AddParameter(command, "@response_rtt", DbType.Double, null);
-                            DbParameter paramRcode = AddParameter(command, "@rcode", DbType.Int32, null);
-                            DbParameter paramQname = AddParameter(command, "@qname", DbType.String, null);
-                            DbParameter paramQtype = AddParameter(command, "@qtype", DbType.Int32, null);
-                            DbParameter paramQclass = AddParameter(command, "@qclass", DbType.Int32, null);
-                            DbParameter paramAnswer = AddParameter(command, "@answer", DbType.String, null);
+                            for (int i = 0; i < values.Length; i++)
+                                literals[i] = ToSqlLiteral(values[i]);
 
-                            paramServer.Value = _dnsServer?.ServerDomain ?? (object)DBNull.Value;
+                            statements.Add("INSERT INTO dns_logs (server, timestamp, client_ip, protocol, response_type, response_rtt, rcode, qname, qtype, qclass, answer) VALUES (" + string.Join(", ", literals) + ");");
+                        }
 
-                            foreach (LogEntry log in logs)
+                        await using (LibSQLCommand command = (LibSQLCommand)CreateCommand(connection))
+                        {
+                            await command.ExecuteTransactionalBatchAsync(statements.ToArray());
+                        }
+                    }
+                    else
+                    {
+                        await using (DbTransaction transaction = await connection.BeginTransactionAsync())
+                        {
+                            await using (DbCommand command = CreateCommand(connection))
                             {
-                                paramTimestamp.Value = log.Timestamp.ToString(TIMESTAMP_FORMAT, CultureInfo.InvariantCulture);
-                                paramClientIp.Value = log.RemoteEP.Address.ToString();
-                                paramProtocol.Value = (int)log.Protocol;
+                                command.Transaction = transaction;
+                                command.CommandText = "INSERT INTO dns_logs (server, timestamp, client_ip, protocol, response_type, response_rtt, rcode, qname, qtype, qclass, answer) VALUES (@server, @timestamp, @client_ip, @protocol, @response_type, @response_rtt, @rcode, @qname, @qtype, @qclass, @answer);";
 
-                                DnsServerResponseType responseType;
+                                DbParameter paramServer = AddParameter(command, "@server", DbType.String, null);
+                                DbParameter paramTimestamp = AddParameter(command, "@timestamp", DbType.String, null);
+                                DbParameter paramClientIp = AddParameter(command, "@client_ip", DbType.String, null);
+                                DbParameter paramProtocol = AddParameter(command, "@protocol", DbType.Int32, null);
+                                DbParameter paramResponseType = AddParameter(command, "@response_type", DbType.Int32, null);
+                                DbParameter paramResponseRtt = AddParameter(command, "@response_rtt", DbType.Double, null);
+                                DbParameter paramRcode = AddParameter(command, "@rcode", DbType.Int32, null);
+                                DbParameter paramQname = AddParameter(command, "@qname", DbType.String, null);
+                                DbParameter paramQtype = AddParameter(command, "@qtype", DbType.Int32, null);
+                                DbParameter paramQclass = AddParameter(command, "@qclass", DbType.Int32, null);
+                                DbParameter paramAnswer = AddParameter(command, "@answer", DbType.String, null);
 
-                                if (log.Response.Tag == null)
-                                    responseType = DnsServerResponseType.Recursive;
-                                else
-                                    responseType = (DnsServerResponseType)log.Response.Tag;
-
-                                paramResponseType.Value = (int)responseType;
-
-                                if ((responseType == DnsServerResponseType.Recursive) && (log.Response.Metadata is not null))
-                                    paramResponseRtt.Value = log.Response.Metadata.RoundTripTime;
-                                else
-                                    paramResponseRtt.Value = DBNull.Value;
-
-                                paramRcode.Value = (int)log.Response.RCODE;
-
-                                if (log.Request.Question.Count > 0)
+                                foreach (LogEntry log in logs)
                                 {
-                                    DnsQuestionRecord query = log.Request.Question[0];
+                                    object?[] values = GetInsertValues(log);
 
-                                    paramQname.Value = query.Name.ToLowerInvariant();
-                                    paramQtype.Value = (int)query.Type;
-                                    paramQclass.Value = (int)query.Class;
-                                }
-                                else
-                                {
-                                    paramQname.Value = DBNull.Value;
-                                    paramQtype.Value = DBNull.Value;
-                                    paramQclass.Value = DBNull.Value;
+                                    for (int i = 0; i < values.Length; i++)
+                                        command.Parameters[i].Value = values[i] ?? DBNull.Value;
+
+                                    await command.ExecuteNonQueryAsync();
                                 }
 
-                                if (log.Response.Answer.Count == 0)
-                                {
-                                    if (log.Response.Truncation)
-                                        paramAnswer.Value = "[TRUNCATED]";
-                                    else
-                                        paramAnswer.Value = DBNull.Value;
-                                }
-                                else if ((log.Response.Answer.Count > 2) && log.Response.IsZoneTransfer)
-                                {
-                                    paramAnswer.Value = "[ZONE TRANSFER]";
-                                }
-                                else
-                                {
-                                    string? answer = null;
-
-                                    foreach (DnsResourceRecord record in log.Response.Answer)
-                                    {
-                                        if (answer is null)
-                                            answer = record.Type.ToString() + " " + record.RDATA.ToString();
-                                        else
-                                            answer += ", " + record.Type.ToString() + " " + record.RDATA.ToString();
-                                    }
-
-                                    paramAnswer.Value = answer;
-                                }
-
-                                await command.ExecuteNonQueryAsync();
+                                await transaction.CommitAsync();
                             }
-
-                            await transaction.CommitAsync();
                         }
                     }
                 }
@@ -496,7 +583,7 @@ namespace QueryLogsSqlite
             {
                 await connection.OpenAsync();
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = @"
 CREATE TABLE IF NOT EXISTS dns_logs
@@ -520,7 +607,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
 
                 try
                 {
-                    await using (DbCommand command = connection.CreateCommand())
+                    await using (DbCommand command = CreateCommand(connection))
                     {
                         command.CommandText = "ALTER TABLE dns_logs ADD COLUMN response_rtt REAL;";
                         await command.ExecuteNonQueryAsync();
@@ -531,7 +618,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
 
                 try
                 {
-                    await using (DbCommand command = connection.CreateCommand())
+                    await using (DbCommand command = CreateCommand(connection))
                     {
                         command.CommandText = "ALTER TABLE dns_logs ADD COLUMN server VARCHAR(255);";
                         await command.ExecuteNonQueryAsync();
@@ -540,85 +627,97 @@ CREATE TABLE IF NOT EXISTS dns_logs
                 catch
                 { }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_server ON dns_logs (server);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                // Backfill rows created before the server column existed so they remain visible after upgrading.
+                if (!string.IsNullOrEmpty(_dnsServer?.ServerDomain))
+                {
+                    await using (DbCommand command = CreateCommand(connection))
+                    {
+                        command.CommandText = "UPDATE dns_logs SET server = @server WHERE server IS NULL;";
+                        AddParameter(command, "@server", DbType.String, _dnsServer.ServerDomain);
+
+                        await command.ExecuteNonQueryAsync();
+                    }
+                }
+
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_timestamp ON dns_logs (timestamp);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_client_ip ON dns_logs (client_ip);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_protocol ON dns_logs (protocol);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_response_type ON dns_logs (response_type);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_rcode ON dns_logs (rcode);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_qname ON dns_logs (qname);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_qtype ON dns_logs (qtype);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_qclass ON dns_logs (qclass);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_timestamp_client_ip ON dns_logs (timestamp, client_ip);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_timestamp_qname ON dns_logs (timestamp, qname);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_client_qname ON dns_logs (client_ip, qname);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_query ON dns_logs (qname, qtype);";
                     await command.ExecuteNonQueryAsync();
                 }
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "CREATE INDEX IF NOT EXISTS index_all ON dns_logs (server, timestamp, client_ip, protocol, response_type, rcode, qname, qtype, qclass);";
                     await command.ExecuteNonQueryAsync();
@@ -688,7 +787,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
             if (qname is not null)
                 qname = qname.ToLowerInvariant();
 
-            string whereClause = "(server = @server OR server IS NULL) AND ";
+            string whereClause = "server = @server AND ";
 
             if (start is not null)
                 whereClause += "timestamp >= @start AND ";
@@ -737,7 +836,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
                 //find total entries
                 long totalEntries;
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = "SELECT Count(*) FROM dns_logs" + (string.IsNullOrEmpty(whereClause) ? ";" : " WHERE " + whereClause + ";");
 
@@ -757,7 +856,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
 
                 List<DnsLogEntry> entries = new List<DnsLogEntry>(entriesPerPage);
 
-                await using (DbCommand command = connection.CreateCommand())
+                await using (DbCommand command = CreateCommand(connection))
                 {
                     command.CommandText = @"
 SELECT
