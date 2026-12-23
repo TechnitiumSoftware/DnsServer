@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Technitium DNS Server
+Comment=DNS server with a browser-based management console
+Exec=AppRun
+Icon=technitium-dns
+Terminal=true
+Categories=Network;

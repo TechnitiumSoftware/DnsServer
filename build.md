@@ -14,6 +14,14 @@ To build the Technitium DNS Server Windows Setup, you need to install [Microsoft
 
 Follow the instructions given below to build and install the DNS server from source. These instructions are written for Ubuntu and Raspberry Pi OS but, you can easily follow similar steps on your favorite distro.
 
+### Experimental x86-64 AppImage
+
+The sharun-based AppImage is built on x86-64 Ubuntu 24.04 with the .NET SDK, Python 3, curl, and the native .NET, ICU, OpenSSL, LDAP, and Kerberos libraries and their package copyright files installed. Clone `TechnitiumLibrary` alongside this repository as described below, then run `sh appimage/build.sh`. The output is `dist/Technitium-DNS-Server-x86_64.AppImage`; the build workspace remains in `dist` for inspection.
+
+Run `sudo ./Technitium-DNS-Server-x86_64.AppImage --appimage-extract-and-run` and open `http://localhost:5380`. The first run defaults the web console to all IPv4 interfaces; secure it before exposing it to a network. Set `DNS_SERVER_WEB_SERVICE_LOCAL_ADDRESSES` before the first run to change that default. Configuration and logs are stored in `$XDG_DATA_HOME/technitium-dns`, or `$HOME/.local/share/technitium-dns`; `TECHNITIUM_DNS_CONFIG_DIR` overrides this location. When run with sudo, these paths typically belong to root.
+
+This experimental package does not configure SysVinit autostart or DNS-over-QUIC. It bundles native libraries and needs rebuilding for security updates. MX Linux, Wayland browsers, and DNS on port 53 have not been validated.
+
 1. Install prerequisites like curl and git.
 ```
 sudo apt update

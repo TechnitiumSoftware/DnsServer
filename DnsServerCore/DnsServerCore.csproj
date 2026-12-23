@@ -50,6 +50,7 @@
 	<ItemGroup>
 		<PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
 		<PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="10.0.13" />
+		<PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
 		<PackageReference Include="QRCoder" Version="1.8.1" />
 		<PackageReference Include="System.DirectoryServices.Protocols" Version="10.0.13" />
 	</ItemGroup>

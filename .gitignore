@@ -21,6 +21,7 @@
 bld/
 [Bb]in/
 [Oo]bj/
+/dist/
 
 # Visual Studio 2015 cache/options directory
 .vs/
