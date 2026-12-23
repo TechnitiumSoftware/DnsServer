@@ -289,8 +289,9 @@ namespace QueryLogsSqlite
                         await using (DbCommand command = connection.CreateCommand())
                         {
                             command.Transaction = transaction;
-                            command.CommandText = "INSERT INTO dns_logs (timestamp, client_ip, protocol, response_type, response_rtt, rcode, qname, qtype, qclass, answer) VALUES (@timestamp, @client_ip, @protocol, @response_type, @response_rtt, @rcode, @qname, @qtype, @qclass, @answer);";
+                            command.CommandText = "INSERT INTO dns_logs (server, timestamp, client_ip, protocol, response_type, response_rtt, rcode, qname, qtype, qclass, answer) VALUES (@server, @timestamp, @client_ip, @protocol, @response_type, @response_rtt, @rcode, @qname, @qtype, @qclass, @answer);";
 
+                            DbParameter paramServer = AddParameter(command, "@server", DbType.String, null);
                             DbParameter paramTimestamp = AddParameter(command, "@timestamp", DbType.String, null);
                             DbParameter paramClientIp = AddParameter(command, "@client_ip", DbType.String, null);
                             DbParameter paramProtocol = AddParameter(command, "@protocol", DbType.Int32, null);
@@ -301,6 +302,8 @@ namespace QueryLogsSqlite
                             DbParameter paramQtype = AddParameter(command, "@qtype", DbType.Int32, null);
                             DbParameter paramQclass = AddParameter(command, "@qclass", DbType.Int32, null);
                             DbParameter paramAnswer = AddParameter(command, "@answer", DbType.String, null);
+
+                            paramServer.Value = _dnsServer?.ServerDomain ?? (object)DBNull.Value;
 
                             foreach (LogEntry log in logs)
                             {
@@ -498,17 +501,18 @@ namespace QueryLogsSqlite
                     command.CommandText = @"
 CREATE TABLE IF NOT EXISTS dns_logs
 (
-    dlid INTEGER PRIMARY KEY,
+    dlid INTEGER PRIMARY KEY AUTOINCREMENT,
+    server VARCHAR(255),
     timestamp DATETIME NOT NULL,
     client_ip VARCHAR(39) NOT NULL,
-    protocol TINYINT NOT NULL,
+    protocol TINYINT UNSIGNED NOT NULL,
     response_type TINYINT NOT NULL,
     response_rtt REAL,
     rcode TINYINT NOT NULL,
     qname VARCHAR(255),
-    qtype SMALLINT,
+    qtype SMALLINT UNSIGNED,
     qclass SMALLINT,
-    answer TEXT
+    answer VARCHAR(4000)
 );
 ";
                     await command.ExecuteNonQueryAsync();
@@ -524,6 +528,23 @@ CREATE TABLE IF NOT EXISTS dns_logs
                 }
                 catch
                 { }
+
+                try
+                {
+                    await using (DbCommand command = connection.CreateCommand())
+                    {
+                        command.CommandText = "ALTER TABLE dns_logs ADD COLUMN server VARCHAR(255);";
+                        await command.ExecuteNonQueryAsync();
+                    }
+                }
+                catch
+                { }
+
+                await using (DbCommand command = connection.CreateCommand())
+                {
+                    command.CommandText = "CREATE INDEX IF NOT EXISTS index_server ON dns_logs (server);";
+                    await command.ExecuteNonQueryAsync();
+                }
 
                 await using (DbCommand command = connection.CreateCommand())
                 {
@@ -599,7 +620,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
 
                 await using (DbCommand command = connection.CreateCommand())
                 {
-                    command.CommandText = "CREATE INDEX IF NOT EXISTS index_all ON dns_logs (timestamp, client_ip, protocol, response_type, rcode, qname, qtype, qclass);";
+                    command.CommandText = "CREATE INDEX IF NOT EXISTS index_all ON dns_logs (server, timestamp, client_ip, protocol, response_type, rcode, qname, qtype, qclass);";
                     await command.ExecuteNonQueryAsync();
                 }
             }
@@ -667,7 +688,7 @@ CREATE TABLE IF NOT EXISTS dns_logs
             if (qname is not null)
                 qname = qname.ToLowerInvariant();
 
-            string whereClause = string.Empty;
+            string whereClause = "(server = @server OR server IS NULL) AND ";
 
             if (start is not null)
                 whereClause += "timestamp >= @start AND ";
@@ -807,8 +828,10 @@ LIMIT @limit OFFSET @offset";
 
         #region private
 
-        private static void AddQueryParameters(DbCommand command, DateTime? start, DateTime? end, IPAddress? clientIpAddress, DnsTransportProtocol? protocol, DnsServerResponseType? responseType, DnsResponseCode? rcode, string? qname, DnsResourceRecordType? qtype, DnsClass? qclass)
+        private void AddQueryParameters(DbCommand command, DateTime? start, DateTime? end, IPAddress? clientIpAddress, DnsTransportProtocol? protocol, DnsServerResponseType? responseType, DnsResponseCode? rcode, string? qname, DnsResourceRecordType? qtype, DnsClass? qclass)
         {
+            AddParameter(command, "@server", DbType.String, _dnsServer?.ServerDomain ?? (object)DBNull.Value);
+
             if (start is not null)
                 AddParameter(command, "@start", DbType.String, start.Value.ToString(TIMESTAMP_FORMAT, CultureInfo.InvariantCulture));
 
